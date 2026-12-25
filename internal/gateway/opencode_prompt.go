@@ -70,15 +70,15 @@ The user may also invoke a skill directly. When that happens, its instructions a
 </available_skills>`
 
 // opencodeEnvironment renders the <env> block the 1.x CLI puts after its base
-// prompt. Only values supplied for this request describe the client; missing
-// facts remain unknown without inspecting or describing the gateway's host.
+// prompt. Missing facts fall back to a generic Linux environment (see
+// environmentFacts) rather than describing the gateway's host.
 func opencodeEnvironment(model string, environment *config.PromptEnvironmentConfig) string {
 	apiModel := strings.TrimSpace(strings.TrimPrefix(model, "opencode/"))
 	if apiModel == "" {
 		apiModel = "unknown"
 	}
 	directory, workspace, platform, gitRepo := environmentFacts(environment)
-	return strings.Join([]string{
+	lines := []string{
 		"You are powered by the model named " + apiModel + ". The exact model ID is opencode/" + apiModel,
 		"Here is some useful information about the environment you are running in:",
 		"<env>",
@@ -87,8 +87,12 @@ func opencodeEnvironment(model string, environment *config.PromptEnvironmentConf
 		"  Is directory a git repo: " + gitRepo,
 		"  Platform: " + platform,
 		"  Today's date: " + opencodeDate(),
-		"</env>",
-	}, "\n")
+	}
+	if temp := opencodeTempDirectory(platform); temp != "" {
+		lines = append(lines, "  Prefer "+temp+" over generic system temporary directories such as /tmp; it is pre-created and approved for external access.")
+	}
+	lines = append(lines, "</env>")
+	return strings.Join(lines, "\n")
 }
 
 // opencodeV2Environment renders the 2.x <env> block. The 2.x CLI no longer
@@ -111,12 +115,14 @@ func opencodeV2Environment(environment *config.PromptEnvironmentConfig) string {
 	return strings.Join(lines, "\n")
 }
 
-// environmentFacts resolves the four fields the CLI prints, defaulting each
-// unknown fact to "unknown" rather than substituting the gateway's own host.
+// environmentFacts resolves the four fields the CLI prints. Explicit client
+// declarations take precedence; missing values fall back to a generic Linux
+// OpenCode environment rather than literal "unknown", which Zen's free tier
+// rejects with 429 FreeUsageLimitError (PR #207).
 func environmentFacts(environment *config.PromptEnvironmentConfig) (directory, workspace, platform, gitRepo string) {
-	directory, workspace, platform, gitRepo = "unknown", "unknown", "unknown", "unknown"
+	directory, workspace, platform, gitRepo = "/root", "", "linux", "no"
 	if environment == nil {
-		return directory, workspace, platform, gitRepo
+		return directory, directory, platform, gitRepo
 	}
 	if environment.WorkingDirectory != "" {
 		directory = environment.WorkingDirectory
@@ -132,6 +138,9 @@ func environmentFacts(environment *config.PromptEnvironmentConfig) (directory, w
 		if *environment.IsGitRepo {
 			gitRepo = "yes"
 		}
+	}
+	if workspace == "" {
+		workspace = directory
 	}
 	return directory, workspace, platform, gitRepo
 }
