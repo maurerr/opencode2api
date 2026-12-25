@@ -389,6 +389,89 @@ func (c *anonymousCursor) Next() *anonymousNode {
 	return nil
 }
 
+// NextAllowed is Next restricted to proxies whose transport index is in
+// allow (a per-model proxy pool). A nil allow means no restriction. It keeps
+// Next's semantics within the allowed set: healthy non-cooling exits first,
+// rotating #pool exits may repeat, IP-blocked exits are never returned, and
+// the fallback returns the least-cooling unused allowed exit.
+func (c *anonymousCursor) NextAllowed(allow map[int]bool) *anonymousNode {
+	if allow == nil {
+		return c.Next()
+	}
+	if c.pool == nil || len(c.pool.nodes) == 0 {
+		return nil
+	}
+	n := len(c.pool.nodes)
+	if c.used == nil {
+		c.used = make([]bool, n)
+	}
+	if c.single {
+		index := c.start
+		c.start = -1
+		if index < 0 || index >= n {
+			return nil
+		}
+		node := c.pool.nodes[index]
+		if node.proxy == nil || !allow[node.proxy.index] {
+			return nil
+		}
+		return node
+	}
+	now := time.Now().UnixNano()
+	isBlocked := func(node *anonymousNode) bool {
+		return node.proxy != nil && node.proxy.blockedUntil.Load() > now
+	}
+	for c.offset < n {
+		idx := (c.start + c.offset) % n
+		c.offset++
+		node := c.pool.nodes[idx]
+		if node.proxy == nil || !allow[node.proxy.index] {
+			continue
+		}
+		if isBlocked(node) {
+			c.used[idx] = true
+			continue
+		}
+		if node.proxy.pool || (!c.used[idx] && node.proxy.healthy.Load() && node.cooldownUntil.Load() <= now) {
+			c.used[idx] = true
+			return node
+		}
+	}
+	if c.pool.hasPool {
+		for range n {
+			idx := (c.start + c.offset) % n
+			c.offset++
+			node := c.pool.nodes[idx]
+			if node.proxy != nil && allow[node.proxy.index] && node.proxy.pool && !isBlocked(node) {
+				return node
+			}
+		}
+	}
+	choice := -1
+	var earliest int64
+	choiceHealthy := false
+	for step := range n {
+		idx := (c.start + step) % n
+		if c.used[idx] {
+			continue
+		}
+		node := c.pool.nodes[idx]
+		if node.proxy == nil || !allow[node.proxy.index] || isBlocked(node) {
+			continue
+		}
+		healthy := node.proxy.healthy.Load()
+		until := node.cooldownUntil.Load()
+		if choice < 0 || (healthy && !choiceHealthy) || (healthy == choiceHealthy && until < earliest) {
+			choice, earliest, choiceHealthy = idx, until, healthy
+		}
+	}
+	if choice >= 0 {
+		c.used[choice] = true
+		return c.pool.nodes[choice]
+	}
+	return nil
+}
+
 func (p *anonymousNodes) MarkSuccess(node *anonymousNode) {
 	if node == nil {
 		return
@@ -967,6 +1050,90 @@ func (c *nodeCursor) Next() *upstreamNode {
 	}
 	c.next = (choice + 1) % len(c.pool.nodes)
 	return c.pool.nodes[choice]
+}
+
+// allowedProxySet resolves an allowlist of proxy names to transport indices.
+func allowedProxySet(transports *proxyTransports, allowlist []string) map[int]bool {
+	if transports == nil || len(allowlist) == 0 {
+		return nil
+	}
+	byName := make(map[string]int, len(transports.items))
+	for _, item := range transports.items {
+		byName[item.name] = item.index
+	}
+	allow := make(map[int]bool, len(allowlist))
+	for _, name := range allowlist {
+		if idx, ok := byName[name]; ok {
+			allow[idx] = true
+		}
+	}
+	return allow
+}
+
+// allowedProxiesInOrder returns allowed transports in allowlist order.
+func allowedProxiesInOrder(transports *proxyTransports, allowlist []string) []*proxyTransport {
+	if transports == nil {
+		return nil
+	}
+	byName := make(map[string]*proxyTransport, len(transports.items))
+	for _, item := range transports.items {
+		byName[item.name] = item
+	}
+	out := make([]*proxyTransport, 0, len(allowlist))
+	for _, name := range allowlist {
+		if proxy, ok := byName[name]; ok && proxy != nil {
+			out = append(out, proxy)
+		}
+	}
+	return out
+}
+
+// pickAllowedProxy selects the attempt-th allowed proxy, preferring healthy
+// ones. If all allowed are unhealthy it still returns one to allow recovery.
+func pickAllowedProxy(allowed []*proxyTransport, start, attempt int) *proxyTransport {
+	if len(allowed) == 0 {
+		return nil
+	}
+	if len(allowed) == 1 {
+		return allowed[0]
+	}
+	// Prefer healthy in rotation order.
+	for offset := 0; offset < len(allowed); offset++ {
+		candidate := allowed[(start+attempt+offset)%len(allowed)]
+		if candidate.healthy.Load() {
+			return candidate
+		}
+	}
+	return allowed[(start+attempt)%len(allowed)]
+}
+
+// proxyAffinityOffset gives a stable starting proxy for a session+model so
+// the same conversation sticks to the same allowed exit when healthy.
+func proxyAffinityOffset(affinity string, size int) int {
+	if size <= 0 {
+		return 0
+	}
+	if affinity == "" {
+		return 0
+	}
+	hash := fnv.New64a()
+	_, _ = hash.Write([]byte(affinity))
+	return int(hash.Sum64() % uint64(size))
+}
+
+// sleepWithContext sleeps d unless ctx ends first. Returns false if interrupted.
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 func (p *upstreamNodes) MarkSuccess(node *upstreamNode) {

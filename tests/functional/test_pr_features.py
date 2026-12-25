@@ -378,6 +378,98 @@ class TestChatN(Base):
         self.assertEqual(g.chat(n=1).status, 200)
         self.assertEqual(g.chat(n=0).status, 400)
 
+ERR500 = {"status": 500, "json": {"error": {"message": "upstream exploded"}}}
+
+
+class TestModelFallback(Base):
+    """PR #115: single-hop model_fallback on retryable exhaustion."""
+
+    def test_retryable_failure_falls_back_to_other_model(self):
+        def script(rec):
+            if rec["method"] == "POST" and rec["body"].get("model") == "mock-model":
+                return ERR500
+
+        m = self.mock(script)
+        g = self.gateway(m, config={"model_fallback": {"mock-model": "other-model"}})
+        g.start()
+        g.wait_models()
+        r = g.chat()
+        self.assertEqual(r.status, 200, r.text)
+        self.assertEqual(m.posts()[-1]["body"]["model"], "other-model")
+        self.assertEqual(r.headers.get("x-resolved-model"), "other-model")
+
+    def test_non_retryable_4xx_does_not_fall_back(self):
+        def script(rec):
+            if rec["method"] == "POST" and rec["body"].get("model") == "mock-model":
+                return {"status": 400, "json": {"error": {"message": "bad request"}}}
+
+        m = self.mock(script)
+        g = self.gateway(m, config={"model_fallback": {"mock-model": "other-model"}})
+        g.start()
+        g.wait_models()
+        r = g.chat()
+        self.assertEqual(r.status, 400, r.text)
+        self.assertNotIn("other-model", [p["body"].get("model") for p in m.posts()])
+
+    def test_fallback_is_single_hop(self):
+        m = self.mock(lambda rec: ERR500 if rec["method"] == "POST" else None)
+        g = self.gateway(m, config={"model_fallback": {"mock-model": "other-model"}})
+        g.start()
+        g.wait_models()
+        t0 = time.time()
+        r = g.chat()
+        self.assertGreaterEqual(r.status, 500)
+        self.assertLess(time.time() - t0, 25)
+        self.assertEqual({p["body"]["model"] for p in m.posts()}, {"mock-model", "other-model"})
+
+    def test_fallback_cycle_is_rejected_or_bounded(self):
+        m = self.mock(lambda rec: ERR500 if rec["method"] == "POST" else None)
+        g = self.gateway(m, config={"model_fallback": {"mock-model": "other-model", "other-model": "mock-model"}})
+        try:
+            g.start()
+        except RuntimeError:
+            # Startup rejects the cyclic config (main's startup error is
+            # deliberately generic and does not name the cycle).
+            return
+        g.wait_models()
+        t0 = time.time()
+        self.assertGreaterEqual(g.chat().status, 500)
+        self.assertLess(time.time() - t0, 25, "fallback must not ping-pong")
+
+    def test_no_fallback_configured_fails_plainly(self):
+        m = self.mock(lambda rec: ERR500 if rec["method"] == "POST" else None)
+        g = self.gateway(m)
+        g.start()
+        self.assertGreaterEqual(g.chat().status, 500)
+        self.assertEqual({p["body"]["model"] for p in m.posts()}, {"mock-model"})
+
+
+class TestProxyPoolConfigRoundTrip(Base):
+    """PR #115: GET /api/config view (effective_proxies, masked proxy_by_model)
+    round-trips through PUT; unknown fields are still rejected."""
+
+    def test_config_view_round_trips(self):
+        m = self.mock()
+        g = self.gateway(m, config={
+            "proxies": ["direct"],
+            "proxy_by_model": {"mock-model": ["direct"]},
+            "model_fallback": {"mock-model": "other-model"},
+        })
+        g.start()
+        g.login()
+        view = g.admin("GET", "/api/config").json()
+        self.assertIn("effective_proxies", view)
+        self.assertEqual([e["display"] for e in view["proxy_by_model"]["mock-model"]], ["direct"])
+        r = g.put_config(lambda v: None)
+        self.assertEqual(r.status, 200, r.text)
+        view = g.admin("GET", "/api/config").json()
+        self.assertEqual(view["model_fallback"], {"mock-model": "other-model"})
+        self.assertEqual([e["display"] for e in view["proxy_by_model"]["mock-model"]], ["direct"])
+        r = g.put_config(lambda v: v.update(bogus_field=1))
+        self.assertEqual(r.status, 400, r.text)
+        self.assertIn("bogus_field", r.text)
+
+
 
 if __name__ == "__main__":
     unittest.main()

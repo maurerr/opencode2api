@@ -220,6 +220,7 @@ func (g *Gateway) handleRotation(w http.ResponseWriter, r *http.Request, externa
 				meta.Tier = string(route.Tier)
 				meta.Protocol = route.Protocol
 				meta.Attempts = total
+				meta.Effort = g.resolvedEffort(token.Model, route.Tier, route.Protocol)
 				meta.Usage = wire.Usage{}
 				meta.UsageReported = false
 			}
@@ -323,6 +324,8 @@ func (g *Gateway) rotationAttempt(parent context.Context, w http.ResponseWriter,
 	}
 	var resp *http.Response
 	var toolRenames *wire.ToolRenames
+	var servingNodes *upstreamNodes
+	var servingNode *upstreamNode
 	shaped := false
 	if g.tierOAuth(route.Tier) != nil {
 		resp, err = g.oauthAttempt(ctx, route, bodies[route.Tier], ids, attempt, attempt-1, 0)
@@ -350,7 +353,18 @@ func (g *Gateway) rotationAttempt(parent context.Context, w http.ResponseWriter,
 			result.err = fmt.Errorf("no %s key", route.Tier)
 			return result
 		}
+		servingNodes, servingNode = nodes, node
 		proxy := nodes.Proxy(node)
+		if g.cfg.HasCustomProxyPool(route.ID) {
+			// Per-model pool: the exit comes from the model's allowed set,
+			// not the key's sticky binding.
+			if allowed := allowedProxiesInOrder(g.transports, g.cfg.ProxyAllowlistFor(route.ID)); len(allowed) > 0 {
+				proxy = pickAllowedProxy(allowed, proxyAffinityOffset(ids.Session+"\x00"+route.ID, len(allowed)), attempt)
+			} else {
+				result.err = errors.New("no allowed proxy available for model")
+				return result
+			}
+		}
 		if proxy == nil {
 			result.err = errors.New("no proxy")
 			return result
@@ -455,6 +469,16 @@ func (g *Gateway) rotationAttempt(parent context.Context, w http.ResponseWriter,
 			result.reason = "quota_or_rate_limit"
 		} else if !committed && ctx.Err() != nil {
 			result.reason = "first_output_timeout"
+		}
+		if committed && err != nil && !result.quota && original.Context().Err() == nil && !wire.UpstreamSignaledError(err) {
+			var clientGone *wire.ClientWriteError
+			if !errors.As(err, &clientGone) {
+				// The model is already paused by the caller; also nudge the
+				// key so the next turn doesn't stick to the broken exit.
+				if servingNodes != nil && servingNode != nil {
+					servingNodes.MarkFailure(servingNode, nil, err)
+				}
+			}
 		}
 		return result
 	}

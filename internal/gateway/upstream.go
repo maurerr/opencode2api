@@ -478,7 +478,8 @@ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, b
 		return nil, errAnonymousLanePaused, 0
 	}
 	defer g.anonymous.ReleaseProbe()
-	if !g.usesWARP(route.ID, config.TierZen, true, route.ProtocolFor(config.TierZen)) {
+	if g.cfg.HasCustomProxyPool(route.ID) || !g.usesWARP(route.ID, config.TierZen, true, route.ProtocolFor(config.TierZen)) {
+		// A per-model proxy pool pins the exits explicitly, so it wins over WARP.
 		return g.doAnonymousProxyUpstream(ctx, route, bodies, ids, attemptOffset)
 	}
 	fallback := g.cfg.Warp.ProxyFallback && g.anonymous.Len() > 0 && !isDiagnosticRequest(ctx)
@@ -540,6 +541,17 @@ func (g *Gateway) doAnonymousProxyUpstream(ctx context.Context, route models.Rou
 	halted := false
 	cursor := g.anonymous.CursorForOffset(ids.Session, attemptOffset)
 	limit := min(g.anonymous.Len(), g.maxAnonymousExits())
+	var allow map[int]bool
+	if g.cfg.HasCustomProxyPool(route.ID) {
+		allow = allowedProxySet(g.transports, g.cfg.ProxyAllowlistFor(route.ID))
+		if len(allow) == 0 {
+			return nil, errors.New("no allowed proxy available for model"), 0
+		}
+		// proxy_retry.max_attempts may exceed the pool size (exits are
+		// rescanned below); the anonymous-exit cap still bounds how many
+		// distinct allowed exits one request walks.
+		limit = max(limit, min(len(allow), g.maxAnonymousExits()), g.cfg.EffectiveProxyAttempts())
+	}
 	if g.anonymous.HasPool() && g.cfg.Retry.MaxAttempts > limit {
 		limit = g.cfg.Retry.MaxAttempts
 	}
@@ -554,6 +566,8 @@ func (g *Gateway) doAnonymousProxyUpstream(ctx context.Context, route models.Rou
 		}
 		cursor = g.anonymous.CursorForProxy(proxy)
 		limit = 1
+		// An explicitly pinned diagnostic relay wins over the model pool.
+		allow = nil
 	}
 	proxies := 0
 	attempts := 0
@@ -588,14 +602,28 @@ func (g *Gateway) doAnonymousProxyUpstream(ctx context.Context, route models.Rou
 			}
 			break
 		}
-		node := cursor.Next()
+		node := cursor.NextAllowed(allow)
 		if node == nil {
-			// Nothing usable is left. If that is because every exit is under
-			// the free tier's block, report the block rather than the generic
-			// no-proxy error, so the caller can try the authenticated Go tier
-			// or answer with the block itself.
-			blocked = g.anonymous.blockedExits(time.Now())
-			break
+			// Custom pools may retry allowed exits: start a fresh scan so
+			// proxy_retry.max_attempts can exceed the pool size. Only after
+			// a real attempt, so a fully skipped/blocked pool still ends.
+			if allow != nil && attempts > 0 && proxies < limit {
+				cursor = g.anonymous.CursorForOffset(ids.Session, attemptOffset)
+				node = cursor.NextAllowed(allow)
+			}
+			if node == nil {
+				// Nothing usable is left. If that is because every exit is
+				// under the free tier's block, report the block rather than
+				// the generic no-proxy error, so the caller can try the
+				// authenticated Go tier or answer with the block itself.
+				blocked = g.anonymous.blockedExits(time.Now())
+				break
+			}
+		}
+		if attempts > 0 && lastErr != nil && g.cfg.ProxyRetry.IntervalSeconds > 0 {
+			if !sleepWithContext(ctx, time.Duration(g.cfg.ProxyRetry.IntervalSeconds)*time.Second) {
+				break
+			}
 		}
 		if skipAnonymousStreamNode(ctx, node) {
 			continue
@@ -1101,7 +1129,11 @@ func (g *Gateway) doSelectedKeyUpstream(ctx context.Context, route models.Route,
 // next key is tried. An attempt that finishes after ctx is done ends the loop
 // without being held against the key or the proxy. It returns the last
 // response (body still open), else the last error, plus the number of
-// attempts made.
+// attempts made. When the model has a per-model proxy pool
+// (proxy_by_model), keys still rotate but the exit is chosen from the
+// model's allowed pool instead of the key's sticky binding, WARP is not
+// used, the attempt budget is proxy_retry.max_attempts, and transport
+// failures sleep proxy_retry.interval_seconds between attempts.
 func (g *Gateway) doKeyUpstream(ctx context.Context, route models.Route, bodies map[config.Tier][]byte, ids identity.RequestIDs, attemptOffset int) (response *http.Response, resultErr error, resultAttempts int) {
 	if g.tierOAuth(route.Tier) != nil {
 		return g.doOAuthUpstream(ctx, route, bodies, ids, attemptOffset)
@@ -1133,10 +1165,23 @@ func (g *Gateway) doKeyUpstream(ctx context.Context, route models.Route, bodies 
 		body = shaped
 	}
 	setRequestShape(ctx, changed, toolRenames)
-	useWARP := g.usesWARP(route.ID, route.Tier, false, route.ProtocolFor(route.Tier))
+	var allowed []*proxyTransport
+	proxyStart := 0
+	if g.cfg.HasCustomProxyPool(route.ID) {
+		allowed = allowedProxiesInOrder(g.transports, g.cfg.ProxyAllowlistFor(route.ID))
+		if len(allowed) == 0 {
+			return nil, fmt.Errorf("no allowed proxy available for model %q", route.ID), 0
+		}
+		proxyStart = proxyAffinityOffset(ids.Session+"\x00"+route.ID, len(allowed))
+	}
+	// A per-model pool pins the exits explicitly, so it wins over WARP.
+	useWARP := allowed == nil && g.usesWARP(route.ID, route.Tier, false, route.ProtocolFor(route.Tier))
 	// A relay-pinned diagnostic gets exactly one attempt: rotating keys would
 	// no longer describe the relay that was asked for.
 	attemptLimit := g.cfg.Retry.MaxAttempts
+	if allowed != nil {
+		attemptLimit = g.cfg.EffectiveProxyAttempts()
+	}
 	if _, pinned := relayOverrideFrom(ctx); pinned {
 		attemptLimit = 1
 	}
@@ -1148,6 +1193,11 @@ func (g *Gateway) doKeyUpstream(ctx context.Context, route models.Route, bodies 
 				lastErr = ctx.Err()
 			}
 			break
+		}
+		if attempts > 0 && lastErr != nil && allowed != nil && g.cfg.ProxyRetry.IntervalSeconds > 0 {
+			if !sleepWithContext(ctx, time.Duration(g.cfg.ProxyRetry.IntervalSeconds)*time.Second) {
+				break
+			}
 		}
 		node := cursor.Next()
 		if node == nil {
@@ -1167,6 +1217,9 @@ func (g *Gateway) doKeyUpstream(ctx context.Context, route models.Route, bodies 
 			return nil, err, attempts
 		}
 		proxy := nodes.Proxy(node)
+		if allowed != nil {
+			proxy = pickAllowedProxy(allowed, proxyStart, attempts-1)
+		}
 		// A relay pin replaces the proxy the key is bound to, so a pinned
 		// diagnostic measures that relay alone.
 		if pinned, ok := g.relayPin(ctx, proxy); ok {
@@ -1391,6 +1444,7 @@ func (g *Gateway) recordUpstreamAttempt(ctx context.Context, route models.Route,
 		Time: time.Now().UTC(), RequestID: ids.Request, Model: route.ID, Tier: string(route.Tier), Attempt: attempt,
 		KeyID: keyID, Channel: channel, Anonymous: anonymous, Proxy: proxyName, Status: status,
 		DurationMS: max(duration.Milliseconds(), 0), Success: success, Outcome: outcome,
+		Effort: g.resolvedEffort(route.ID, route.Tier, route.Protocol),
 	})
 	if channel != "oauth" && !isDiagnosticRequest(ctx) && g.availability != nil && g.catalog.IsFreeModel(route.ID) {
 		bodySnippet := ""

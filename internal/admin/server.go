@@ -79,6 +79,8 @@ func (a *Server) Handler() http.Handler {
 	mux.Handle("POST /api/models/restore", a.authenticate(a.csrf(http.HandlerFunc(a.handleRestoreModel))))
 	mux.Handle("POST /api/models/manual", a.authenticate(a.csrf(http.HandlerFunc(a.handleManualModel))))
 	mux.Handle("POST /api/models/probe", a.authenticate(a.csrf(http.HandlerFunc(a.handleProbeModels))))
+	// Single-model immediate probe (PR #115); /probe above is the sweep.
+	mux.Handle("POST /api/models/probe-now", a.authenticate(a.csrf(http.HandlerFunc(a.handleProbeModel))))
 	mux.Handle("POST /api/models/hide", a.authenticate(a.csrf(http.HandlerFunc(a.handleHideModel))))
 	mux.Handle("GET /api/rotation", a.authenticate(http.HandlerFunc(a.handleRotation)))
 	mux.Handle("PUT /api/rotation", a.authenticate(a.csrf(http.HandlerFunc(a.handleSaveRotation))))
@@ -159,16 +161,28 @@ type SecretView struct {
 // masked, plus the listeners that are actually in effect and the fields whose
 // change needs a restart.
 type ConfigView struct {
-	Listen        string                   `json:"listen"`
-	ServerKeys    []SecretView             `json:"server_keys"`
-	ZenKeys       []SecretView             `json:"zen_keys"`
-	GoKeys        []SecretView             `json:"go_keys"`
-	Anonymous     bool                     `json:"anonymous"`
-	KeysDirect    bool                     `json:"keys_direct"`
-	Warp          config.WarpConfig        `json:"warp"`
-	Proxies       []SecretView             `json:"proxies"`
-	ProxyFile     string                   `json:"proxyfile"`
-	ProxyBindings map[string]string        `json:"proxy_bindings,omitempty"`
+	Listen        string            `json:"listen"`
+	ServerKeys    []SecretView      `json:"server_keys"`
+	ZenKeys       []SecretView      `json:"zen_keys"`
+	GoKeys        []SecretView      `json:"go_keys"`
+	Anonymous     bool              `json:"anonymous"`
+	KeysDirect    bool              `json:"keys_direct"`
+	Warp          config.WarpConfig `json:"warp"`
+	Proxies       []SecretView      `json:"proxies"`
+	ProxyFile     string            `json:"proxyfile"`
+	ProxyBindings map[string]string `json:"proxy_bindings,omitempty"`
+	// EffectiveProxies is the resolved RuntimeProxies list (proxies+proxyfile)
+	// as id/display pairs, so the WebUI builder can offer proxyfile entries
+	// without pasting raw URLs. Values are fingerprints; PUT accepts both
+	// fingerprints and raw URLs in proxy_by_model and ignores this
+	// read-only field when a client round-trips the whole view.
+	EffectiveProxies []SecretView `json:"effective_proxies,omitempty"`
+	// ProxyByModel is masked the same way as Proxies: pool entries carry
+	// credentials, so the view exposes fingerprints plus a redacted display
+	// string and never the raw URL.
+	ProxyByModel  map[string][]SecretView  `json:"proxy_by_model,omitempty"`
+	ProxyRetry    config.ProxyRetryConfig  `json:"proxy_retry,omitempty"`
+	ModelFallback map[string]string        `json:"model_fallback,omitempty"`
 	Upstream      config.UpstreamConfig    `json:"upstream"`
 	Retry         config.RetryConfig       `json:"retry"`
 	Models        config.ModelsConfig      `json:"models"`
@@ -247,7 +261,19 @@ type ConfigUpdate struct {
 	Models        ModelsUpdate             `json:"models"`
 	Performance   config.PerformanceConfig `json:"performance"`
 	Logging       LoggingUpdate            `json:"logging"`
-	Prefer        config.Tier              `json:"prefer"`
+	// EffectiveProxies is read-only in the GET view (the resolved
+	// proxies+proxyfile list). It is accepted here and ignored so a client
+	// can round-trip the whole GET body; the value is always recomputed
+	// from proxies/proxyfile. Unknown fields are still rejected.
+	EffectiveProxies json.RawMessage `json:"effective_proxies,omitempty"`
+	// Pointers distinguish an omitted field (keep the current pools/fallback,
+	// which is what a WebUI save that does not render them yet implies) from an
+	// explicit empty object (clear it). Pool entries accept raw URLs,
+	// fingerprints, or the {id, display} objects GET returns.
+	ProxyByModel  *map[string][]proxyPoolEntry `json:"proxy_by_model,omitempty"`
+	ProxyRetry    *config.ProxyRetryConfig     `json:"proxy_retry,omitempty"`
+	ModelFallback *map[string]string           `json:"model_fallback,omitempty"`
+	Prefer        config.Tier                  `json:"prefer"`
 	// A pointer distinguishes an omitted field (legacy clients should keep the
 	// current reasoning configuration) from an explicit empty object (clear it).
 	Reasoning *config.ReasoningConfig `json:"reasoning,omitempty"`
@@ -305,15 +331,27 @@ func (a *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	if models.Hidden == nil {
 		models.Hidden = current.Models.Hidden
 	}
+	proxyByModel := current.ProxyByModel
+	if update.ProxyByModel != nil {
+		proxyByModel = proxyPoolValues(*update.ProxyByModel)
+	}
+	proxyRetry := current.ProxyRetry
+	if update.ProxyRetry != nil {
+		proxyRetry = *update.ProxyRetry
+	}
+	modelFallback := current.ModelFallback
+	if update.ModelFallback != nil {
+		modelFallback = *update.ModelFallback
+	}
 	candidate := config.Config{
 		ServerKeyMetadata: current.ServerKeyMetadata,
 		Rotation:          current.Rotation,
 		GoOAuth:           current.GoOAuth,
 		ZenOAuth:          current.ZenOAuth,
 		Listen:            update.Listen, ServerKeys: serverKeys, ZenKeys: zenKeys, GoKeys: goKeys, Anonymous: update.Anonymous, Warp: update.Warp.WarpConfig, Proxies: proxies, ProxyFile: update.ProxyFile,
-		ProxyBindings: proxyBindings,
-		KeysDirect:    current.KeysDirect,
-		Upstream:      update.Upstream, Retry: update.Retry.RetryConfig, Models: models.ModelsConfig, Performance: update.Performance, Logging: update.Logging.LoggingConfig, Prefer: update.Prefer,
+		ProxyBindings: proxyBindings, ProxyByModel: proxyByModel, ProxyRetry: proxyRetry, ModelFallback: modelFallback,
+		KeysDirect: current.KeysDirect,
+		Upstream:   update.Upstream, Retry: update.Retry.RetryConfig, Models: models.ModelsConfig, Performance: update.Performance, Logging: update.Logging.LoggingConfig, Prefer: update.Prefer,
 		Reasoning: reasoning,
 		WebUI:     config.WebUIConfig{Enabled: update.WebUI.Enabled, Listen: update.WebUI.Listen, Username: current.WebUI.Username, PasswordHash: current.WebUI.PasswordHash, SessionTTLMinutes: update.WebUI.SessionTTLMinutes},
 	}
@@ -370,6 +408,15 @@ func (a *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 					candidate.ProxyBindings[key] = existing
 				}
 			}
+		}
+		if update.ProxyByModel == nil {
+			candidate.ProxyByModel = latest.ProxyByModel
+		}
+		if update.ProxyRetry == nil {
+			candidate.ProxyRetry = latest.ProxyRetry
+		}
+		if update.ModelFallback == nil {
+			candidate.ModelFallback = latest.ModelFallback
 		}
 		// A masked URL returned by GET must preserve its original userinfo
 		// when an operator edits unrelated settings.
@@ -527,7 +574,7 @@ func (a *Server) configView() ConfigView {
 	upstream.Anonymous = config.RedactURL(upstream.Anonymous)
 	return ConfigView{
 		Listen: cfg.Listen, ServerKeys: maskSecrets(cfg.ServerKeys, false), ZenKeys: maskSecrets(cfg.ZenKeys, false), GoKeys: maskSecrets(cfg.GoKeys, false), Anonymous: cfg.Anonymous, Warp: cfg.Warp,
-		Proxies: maskSecrets(cfg.Proxies, true), ProxyFile: cfg.ProxyFile, ProxyBindings: proxyBindings, KeysDirect: cfg.KeysDirect, Upstream: upstream, Retry: cfg.Retry, Models: cfg.Models,
+		Proxies: maskSecrets(cfg.Proxies, true), ProxyFile: cfg.ProxyFile, ProxyBindings: proxyBindings, EffectiveProxies: maskSecrets(cfg.RuntimeProxies(), true), ProxyByModel: maskProxyPools(cfg.ProxyByModel), ProxyRetry: cfg.ProxyRetry, ModelFallback: cfg.ModelFallback, KeysDirect: cfg.KeysDirect, Upstream: upstream, Retry: cfg.Retry, Models: cfg.Models,
 		Performance: cfg.Performance, Logging: cfg.Logging, Prefer: cfg.Prefer, Reasoning: cfg.Reasoning,
 		WebUI:     WebUIView{Enabled: cfg.WebUI.Enabled, Listen: cfg.WebUI.Listen, Username: cfg.WebUI.Username, SessionTTLMinutes: cfg.WebUI.SessionTTLMinutes},
 		Effective: EffectiveView{Listen: effective.API, WebUIListen: effective.WebUI, WebUIEnabled: effective.WebUIEnabled},
@@ -545,6 +592,67 @@ func maskSecrets(values []string, proxy bool) []SecretView {
 			display = config.RedactURL(value)
 		}
 		result = append(result, SecretView{ID: config.Fingerprint(value), Display: display})
+	}
+	return result
+}
+
+// proxyPoolEntry is one proxy_by_model entry in a configuration update: a raw
+// proxy URL, a proxy fingerprint, or the {id, display} object GET /api/config
+// returns for the pool, so the whole view round-trips. The display text is
+// never trusted; an ID is a fingerprint that config normalization resolves
+// back to the raw proxy (and rejects if it matches none).
+type proxyPoolEntry string
+
+func (e *proxyPoolEntry) UnmarshalJSON(data []byte) error {
+	var raw string
+	if err := json.Unmarshal(data, &raw); err == nil {
+		*e = proxyPoolEntry(raw)
+		return nil
+	}
+	// display is part of the GET view; accept and ignore it.
+	var view struct {
+		ID      string `json:"id"`
+		Value   string `json:"value"`
+		Display string `json:"display"`
+	}
+	decoder := json.NewDecoder(strings.NewReader(string(data)))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&view); err != nil {
+		return err
+	}
+	switch {
+	case strings.TrimSpace(view.Value) != "":
+		*e = proxyPoolEntry(strings.TrimSpace(view.Value))
+	case view.ID != "":
+		*e = proxyPoolEntry(view.ID)
+	default:
+		return errors.New("proxy_by_model entries must contain a URL, a fingerprint, or an id")
+	}
+	return nil
+}
+
+func proxyPoolValues(pools map[string][]proxyPoolEntry) map[string][]string {
+	if pools == nil {
+		return nil
+	}
+	result := make(map[string][]string, len(pools))
+	for model, pool := range pools {
+		values := make([]string, 0, len(pool))
+		for _, entry := range pool {
+			values = append(values, string(entry))
+		}
+		result[model] = values
+	}
+	return result
+}
+
+func maskProxyPools(pools map[string][]string) map[string][]SecretView {
+	if len(pools) == 0 {
+		return nil
+	}
+	result := make(map[string][]SecretView, len(pools))
+	for model, pool := range pools {
+		result[model] = maskSecrets(pool, true)
 	}
 	return result
 }

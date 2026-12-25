@@ -24,7 +24,10 @@ import (
 type probeResult struct {
 	success, attempted, effortRejected bool
 	reason, channel                    string
-	effort                             models.EffortProbe
+	// proxy is the redacted exit that served the reported attempt, so a
+	// per-IP 403/429 can be told apart from a broken proxy or a bad model.
+	proxy  string
+	effort models.EffortProbe
 }
 
 // resolvedEffort returns the reasoning effort to force on a request for model:
@@ -80,9 +83,18 @@ func probePayload(model string, protocol wire.Protocol, effort string, v1 bool, 
 	return shaped, nil
 }
 
+// Probe scans are bounded: one probe is a full upstream request, so sweeping
+// every configured exit on every availability cycle would multiply probe
+// traffic by the pool size. Two siblings per lane are enough to distinguish
+// "this exit is out of quota" from "the model is gone".
+const (
+	maxProbeAnonymousExits = 2
+	maxProbeKeys           = 2
+)
+
 // probeFreeModel checks whether a free model currently answers on the Zen
-// tier. It tries one anonymous proxy against each anonymous upstream (in
-// anonymousUpstreams order) and then one Zen key, and stops at the first lane
+// tier. It tries up to two anonymous exits against each anonymous upstream (in
+// anonymousUpstreams order) and then up to two Zen keys, and stops at the first lane
 // that succeeds. For a reasoning model whose effort is "auto", a successful
 // baseline is followed by trials from "max" downward to find the highest
 // effort it accepts on this protocol. The reason is model_unavailable only
@@ -117,26 +129,42 @@ func (g *Gateway) probeFreeModel(ctx context.Context, model string) probeResult 
 		key, name, baseURL string
 		client             *http.Client
 		warp               bool
+		proxy              string
 	}
 	var lanes []lane
 	anonymousPaused := false
 	if g.cfg.Anonymous {
 		if g.anonymous.AllowAttempt() {
 			defer g.anonymous.ReleaseProbe()
-			if g.warp != nil && g.usesWARP(model, config.TierZen, true, protocol) {
+			if g.warp != nil && g.usesWARP(model, config.TierZen, true, protocol) && !g.cfg.HasCustomProxyPool(model) {
 				// WARP replaces the anonymous proxy: try the anonymous
 				// upstreams in preference order without consulting the proxy
-				// cursor or a proxy binding.
+				// cursor or a proxy binding. A per-model proxy pool wins over
+				// WARP: the operator pinned this model's exits explicitly.
 				for _, baseURL := range g.anonymousUpstreams() {
-					lanes = append(lanes, lane{key: anonymousZenKey, name: "anonymous", baseURL: baseURL, warp: true})
+					lanes = append(lanes, lane{key: anonymousZenKey, name: "anonymous", baseURL: baseURL, warp: true, proxy: "warp"})
 				}
 			} else {
+				// Probe a couple of sibling anonymous exits, not just the
+				// affinity-pinned first one: the anonymous lane is rate-limited
+				// per exit IP, so one quota-exhausted exit must not fail the
+				// whole model while others serve it fine. The scan is capped
+				// because every probe is a real upstream request. A per-model
+				// pool restricts the exits probed to the allowed set.
+				var allow map[int]bool
+				if g.cfg.HasCustomProxyPool(model) {
+					allow = allowedProxySet(g.transports, g.cfg.ProxyAllowlistFor(model))
+				}
 				cursor := g.anonymous.CursorFor(ids.Session)
-				if node := cursor.Next(); node != nil {
+				for exits := 0; exits < maxProbeAnonymousExits; exits++ {
+					node := cursor.NextAllowed(allow)
+					if node == nil {
+						break
+					}
 					// Try the anonymous upstreams in preference order: the v2
 					// /inference origin before the v1 fallback.
 					for _, baseURL := range g.anonymousUpstreams() {
-						lanes = append(lanes, lane{key: anonymousZenKey, name: "anonymous", baseURL: baseURL, client: g.inferenceClient(node.proxy, baseURL, model)})
+						lanes = append(lanes, lane{key: anonymousZenKey, name: "anonymous", baseURL: baseURL, client: g.inferenceClient(node.proxy, baseURL, model), proxy: config.RedactURL(node.proxy.name)})
 					}
 				}
 			}
@@ -147,12 +175,22 @@ func (g *Gateway) probeFreeModel(ctx context.Context, model string) probeResult 
 			anonymousPaused = true
 		}
 	}
+	// Likewise, one bad key must not decide the verdict while sibling keys
+	// in the same tier are healthy. Bounded for the same traffic reason.
+	seen := make(map[*upstreamNode]bool, g.zenNodes.Len())
 	cursor := g.zenNodes.CursorFor(ids.Session)
-	if node := cursor.Next(); node != nil {
-		if !node.bound && g.usesWARP(model, config.TierZen, false, protocol) {
-			lanes = append(lanes, lane{key: node.key, name: "zen", baseURL: g.cfg.Upstream.Zen, warp: true})
-		} else if proxy := g.zenNodes.Proxy(node); proxy != nil {
-			lanes = append(lanes, lane{key: node.key, name: "zen", baseURL: g.cfg.Upstream.Zen, client: g.inferenceClient(proxy, g.cfg.Upstream.Zen, model)})
+	for keys := 0; keys < maxProbeKeys; {
+		node := cursor.Next()
+		if node == nil || seen[node] {
+			break
+		}
+		seen[node] = true
+		if !node.bound && g.usesWARP(model, config.TierZen, false, protocol) && !g.cfg.HasCustomProxyPool(model) {
+			keys++
+			lanes = append(lanes, lane{key: node.key, name: "zen", baseURL: g.cfg.Upstream.Zen, warp: true, proxy: "warp"})
+		} else if proxy := g.probeProxy(node, model); proxy != nil {
+			keys++
+			lanes = append(lanes, lane{key: node.key, name: "zen", baseURL: g.cfg.Upstream.Zen, client: g.inferenceClient(proxy, g.cfg.Upstream.Zen, model), proxy: config.RedactURL(proxy.name)})
 		}
 	}
 	result := probeResult{reason: "no_probe_channel"}
@@ -169,6 +207,7 @@ func (g *Gateway) probeFreeModel(ctx context.Context, model string) probeResult 
 		}
 		result = run("")
 		result.channel = lane.name
+		result.proxy = lane.proxy
 		if result.success && lane.name == "anonymous" {
 			// A successful anonymous probe proves the lane answers again;
 			// close the breaker so user traffic resumes immediately.
@@ -212,6 +251,19 @@ func (g *Gateway) probeFreeModel(ctx context.Context, model string) probeResult 
 		result.reason = inconclusive
 	}
 	return result
+}
+
+// probeProxy returns the exit a Zen probe for model should use: the key's
+// bound proxy normally, or an allowed pool proxy when the model has a
+// per-model proxy pool (mirroring doKeyUpstreamAllowed).
+func (g *Gateway) probeProxy(node *upstreamNode, model string) *proxyTransport {
+	if g.cfg.HasCustomProxyPool(model) {
+		if allowed := allowedProxiesInOrder(g.transports, g.cfg.ProxyAllowlistFor(model)); len(allowed) > 0 {
+			return pickAllowedProxy(allowed, 0, 0)
+		}
+		return nil
+	}
+	return g.zenNodes.Proxy(node)
 }
 
 // probeAttempt sends one probe request through client with a 60-second budget

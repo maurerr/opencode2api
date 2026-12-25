@@ -4,6 +4,14 @@
 
 本文说明当前实现的管理功能、OAuth、额度、模型轮转、诊断与持久化。服务启动及推理 API 示例见[简体中文 README](../README.zh-CN.md)，完整配置起点为 [config.example.json](../config.example.json)。管理端与推理 API 使用不同监听地址；下文 `/api/*` 都是管理端路由。
 
+## 按模型代理与模型路由
+
+- `proxy_by_model`：`{"A模型":["http://us1:7890","http://us2:7890"],"B模型":["direct"]}`。value 必须是已配置代理原文或其指纹（含 `direct`），顺序即优先级；精确 ID 优先，其次 `*`，未命中走全局池。轮转别名先展开成真实模型再查池。自定义池优先于 WARP 与 Key 的粘性绑定。
+- `GET /api/config` 新增只读 `effective_proxies`（含 proxyfile 解析结果，指纹+脱敏展示）供构造器展示，`proxy_by_model` 同样以指纹脱敏返回；两者都可原样经 `PUT /api/config` 回传（`effective_proxies` 被忽略并重算），保存时省略 `proxy_by_model`/`proxy_retry`/`model_fallback` 则保留现值，显式空对象才清空。
+- `proxy_retry`：池内重试次数（0 跟随 `retry.max_attempts`，最大 10）与间隔秒（0 立即，最大 60，仅 transport 失败时 sleep，总量仍受 `retry.timeout_seconds` 约束）。
+- `model_fallback`：`{"A模型":"B模型"}`。A 尝试耗尽且为可重试失败时跳一次到 B（B 走自己的池/tier，不链式，环路配置会被拒绝）；B 也失败时仍返回 A 的真实错误。`4xx` 参数错、确定性拒绝、OAuth 失败与单 Key 诊断永不跳；隐藏模型与轮转组不能作目标。
+- `POST /api/models/probe-now` 对单个模型立即探测一次并返回结果（含脱敏出口）；`POST /api/models/probe` 仍是全量可用性扫描。
+
 ## 启动与访问
 
 Linux 下使用 Go 1.24 或以上版本，在项目目录以 Bash 编译运行：

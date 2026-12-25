@@ -44,6 +44,9 @@ type Config struct {
 	Proxies           []string                     `json:"proxies"`
 	ProxyFile         string                       `json:"proxyfile"`
 	ProxyBindings     map[string]string            `json:"proxy_bindings,omitempty"`
+	ProxyByModel      map[string][]string          `json:"proxy_by_model,omitempty"`
+	ProxyRetry        ProxyRetryConfig             `json:"proxy_retry,omitempty"`
+	ModelFallback     map[string]string            `json:"model_fallback,omitempty"`
 	Upstream          UpstreamConfig               `json:"upstream"`
 	Retry             RetryConfig                  `json:"retry"`
 	Models            ModelsConfig                 `json:"models"`
@@ -171,6 +174,14 @@ type UpstreamConfig struct {
 	// https://opencode.ai/inference.
 	Anonymous         string                   `json:"anonymous"`
 	PromptEnvironment *PromptEnvironmentConfig `json:"prompt_environment,omitempty"`
+}
+
+// ProxyRetryConfig controls transport-error retries inside one model's
+// allowed proxy pool. MaxAttempts <= 0 means "use retry.max_attempts".
+// IntervalSeconds is the sleep between pool retries (0 = immediate).
+type ProxyRetryConfig struct {
+	MaxAttempts     int `json:"max_attempts,omitempty"`
+	IntervalSeconds int `json:"interval_seconds,omitempty"`
 }
 
 type PromptEnvironmentConfig struct {
@@ -596,6 +607,15 @@ func Normalize(path string, cfg Config) (Config, error) {
 			return Config{}, fmt.Errorf("models.protocols contains invalid mapping %q: %q", model, protocol)
 		}
 	}
+	if err := normalizeProxyByModel(&cfg); err != nil {
+		return Config{}, err
+	}
+	if err := normalizeProxyRetry(&cfg); err != nil {
+		return Config{}, err
+	}
+	if err := normalizeModelFallback(&cfg); err != nil {
+		return Config{}, err
+	}
 	if err := normalizeReasoning(&cfg); err != nil {
 		return Config{}, err
 	}
@@ -766,6 +786,20 @@ func Clone(cfg Config) Config {
 			environment.IsGitRepo = &isGitRepo
 		}
 		cfg.Upstream.PromptEnvironment = &environment
+	}
+	if cfg.ProxyByModel != nil {
+		pools := make(map[string][]string, len(cfg.ProxyByModel))
+		for model, pool := range cfg.ProxyByModel {
+			pools[model] = append([]string(nil), pool...)
+		}
+		cfg.ProxyByModel = pools
+	}
+	if cfg.ModelFallback != nil {
+		fallback := make(map[string]string, len(cfg.ModelFallback))
+		for model, target := range cfg.ModelFallback {
+			fallback[model] = target
+		}
+		cfg.ModelFallback = fallback
 	}
 	if cfg.Models.Protocols != nil {
 		protocols := make(map[string]string, len(cfg.Models.Protocols))

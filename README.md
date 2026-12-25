@@ -163,6 +163,10 @@ The gateway does not implement embeddings, file uploads, image generation, or Re
 | `models.active_probes` | `false`; optional synthetic free-model inference probes. |
 | `reasoning.effort` | Unset in built-in defaults; the example sets `high`. |
 | `reasoning.effort_by_model` | Per-model override of the default effort. |
+| `proxy_by_model` | `{}`; per-model allowed proxy pools (subset of the global proxies). |
+| `proxy_retry.max_attempts` | `0` (use `retry.max_attempts`); range 0–10. |
+| `proxy_retry.interval_seconds` | `0` (immediate); range 0–60, slept only between transport failures. |
+| `model_fallback` | `{}`; single-hop `A→C` fallback on retryable pool exhaustion. |
 
 ### Models and upstream selection
 
@@ -213,6 +217,27 @@ To choose a direct address family per upstream key, first include the routes in 
 ```
 
 Both regular and Bun-shaped traffic use the chosen family, including manual-key model discovery and route health checks. Bound keys fail closed rather than migrating to another route or family; unbound keys retain normal failover. This is a per-key restriction: request policy may still select the anonymous lane or another key/tier with its own route. These routes do not configure host networking, select a particular source address, or guarantee extra upstream allowance. `#pool` is only for proxy URLs, not direct routes.
+
+### Per-model proxies and model fallback
+
+`proxy_by_model` gives each model its own allowed exit pool (a subset of the global `proxies`/`proxyfile` list, in priority order). Unlisted models use the global pool; `"*"` is an optional default override. A custom pool wins over WARP and over a key's sticky proxy binding: keys still rotate, but the exit always comes from the model's pool.
+
+```json
+{
+  "proxies": ["direct", "http://us1:7890", "http://us2:7890"],
+  "proxy_by_model": {
+    "us-only-model": ["http://us1:7890", "http://us2:7890"],
+    "global-model": ["direct"]
+  },
+  "proxy_retry": { "max_attempts": 3, "interval_seconds": 2 },
+  "model_fallback": { "us-only-model": "global-model" }
+}
+```
+
+- Values must already exist in the global proxy list (`direct` included); typos are rejected on save/startup instead of silently falling back. Values accept raw URLs or proxy fingerprints, so the WebUI builder can reference credentialed proxies without pasting passwords. `GET /api/config` returns the resolved list as read-only `effective_proxies` and the pools masked as fingerprints; both round-trip through `PUT /api/config`.
+- Rotation aliases are resolved to the real model first, then the real model's pool applies.
+- `proxy_retry.max_attempts: 0` means "use `retry.max_attempts`"; `interval_seconds` sleeps only between transport failures and never exceeds `retry.timeout_seconds`.
+- `model_fallback` is a single hop (`A→C`, no chaining, cycles rejected). If `A` exhausts its attempts with a retryable failure, `C` is tried with its own pool/tiers and the reply names `C` in `x-resolved-model`; if `C` also fails, the client still gets `A`'s real error. Non-retryable `4xx`, deterministic rejections, OAuth failures, and diagnostic single-key requests never fall back. Hidden models and rotation groups are not valid fallback targets.
 
 An explicit `x-session-id` provides conversation affinity. OpenCode session headers and supported conversation fields also work; otherwise the initial system/user content supplies a seed. Generated identities are scoped to the local API key and process lifetime. Valid official OpenCode session IDs are preserved. Separate independent conversations with explicit IDs and use separate keys where user isolation is required; identical starts under one key can share affinity.
 
