@@ -29,6 +29,60 @@ Windows 原生方式为 `go build -trimpath -o opencode2api.exe ./cmd/opencode2a
 
 配置目录须可写。首次启动会把 `webui.password` 迁移为 Argon2id `password_hash` 并尝试删除包含引导明文密码的备份；这不会加密其他凭证。
 
+## 模型轮转（内置 + 自定义分组）
+
+管理页：`/#rotation`。调用时继续使用 网关的 Base URL（默认
+`http://127.0.0.1:8080/v1`）和已有 API Key，将 `model` 设为分组别名（如 `sota`
+或 `sweet`）。别名列入 `/v1/models`，支持 Chat Completions、Responses 和
+Messages，以及这三种协议的流式输出。真实模型 ID 的原有调用路径保持不变。
+
+分组同时使用 Zen 与 Go 两个 Key Tier：在两者都提供的模型上遵循 `prefer`
+顺序，仅某一 Tier 提供的模型使用该 Tier 的 Key；轮转不经过匿名通道。内置两个
+分组，并可新增任意数量的自定义分组：
+
+- SOTA 固定成员：`deepseek-v4.1-flash`、`glm-5.3`、`grok-4.6`、`kimi-k3`、
+  `qwen3.8-max`，默认按上述顺序。
+- 甜点组为兜底分组：`order` 为空时自动纳入其余所有可用 Zen / Go 模型（按名称
+  排序，新模型追加在末尾）；非空时收敛为列出的成员。下架或协议不受支持的模型
+  保留在列表，但不参与调用。
+- 静态自定义分组仅轮转其 `order` 中列出的模型，成员可来自 Go 或 Zen，不自动
+  扩充，至少需要一个模型。
+- 查询分组按 `query` 自动纳入所有匹配模型：每次模型刷新（OpenCode 能力目录与
+  models.dev 价格）后重新计算，消失的模型自动移除，已有成员保持优先级，新匹配
+  追加到末尾。`query` 是一个 `terms` 序列，按从左到右的顺序组合：第一个条件项
+  作为初始值，其后每个条件项用自身 `op`（`and` 为且、`or` 为或）与当前结果
+  连接。每个条件项要么是单个 `condition`，要么是嵌套的 `group`（本身也是一个
+  `terms` 序列），因此条件可任意分组嵌套（上限 4 层）。条件可筛选 `free`、
+  `deprecated`、`sota`、`routable`、`cost_known`、`reasoning`、`tool_call`、
+  `structured_output`、`context_window`、`max_input`、`max_output`、`cost.input`、
+  `cost.output`、`cost.cache_read`、`cost.cache_write`、`id`、`protocol`、`tier`、
+  `input_modalities`、`output_modalities`；可选 `sort` 按数值或字符串字段排序，
+  `pin` 将匹配模型固定在最前。查询分组不得同时包含 `order`，且至少需要一个条件。
+- 每组共享一个当前模型。成功后保持位置；失败切换后，下次从新位置开始。
+  并发请求通过位置版本号避免旧请求把游标移回去；手动切换不打断在途回答。
+- 普通错误每模型最多 3 次（包含首次），每请求最多消耗 3 个普通错误模型预算。
+  模型耗尽重试后暂停 15 秒。分组请求不使用原有 Key 重试、跨 Tier 降级、
+  自动重定向或 stale-reasoning 补发，也不因单个模型故障暂停整个 Go Key。
+- 429 或明确额度错误直接跳到下一模型，不新增普通错误模型计数；已经发生的
+  普通错误仍计数。允许遍历整组，同一请求不重复模型。暂停时间采用 Retry-After，
+  未提供时为 60 秒。共享套餐额度只用于展示，不能保证换模型后就有余额。
+- 整体超时沿用 `retry.timeout_seconds`。`rotation.first_output_seconds` 默认
+  30 秒，限制每次等待首个有效输出的时间，不限制已经开始的正常流式回答。
+- 流式 start/role/usage 前导事件会等到有效输出或正常结束后再提交。提交前错误
+  可重试；提交后中断会保留已输出内容、追加协议对应的 SSE 错误并结束，随后
+  推进当前位置，下一次请求使用下一个模型。不会在同一响应里拼接替代答案。
+  调用方取消不会触发暂停或切换。
+- 响应 JSON / SSE 的 `model` 保持请求别名，`X-Resolved-Model` 标记实际模型。
+  用量按实际上游模型记录。轮转日志与管理页面仅保留分类后的错误原因，
+  不记录上游错误正文、请求正文或密钥。最近保留 100 条尝试和每组 30 条切换。
+
+配置保存于 `config.json` 的 `rotation` 字段：`sota` / `sweet` 各有 `alias`
+和 `order`，`custom` 为自定义分组数组（静态组含 `alias` 与 `order`；查询组含
+`alias`、`query`，可选 `sort` 与 `pin`）；状态单独原子写入
+`config.json.rotation.json`（0600），包括当前位置、版本、动态追加或查询解析出的
+顺序、暂停期限和最近记录。修改 Key 或其他配置时沿用同一个轮转状态管理器。
+页面展示状态写入失败提示，首次无法写入则拒绝启动。
+
 ## 页面与管理认证
 
 | 页面 | 地址 | 功能 |
@@ -41,6 +95,20 @@ Windows 原生方式为 `go build -trimpath -o opencode2api.exe ./cmd/opencode2a
 | 模型轮转 | `/#rotation` | 分组顺序、当前位置、暂停与尝试记录。 |
 | 配置中心 | `/#config` | Key、代理、超时、路由、WARP 与日志设置。 |
 | 账号安全 | `/#account` | 修改管理员账号和密码。 |
+
+- `GET /api/rotation`：分组配置、可用状态、暂停期限、切换、尝试记录、可供静态
+  分组选择的模型列表 `available_models`，以及查询构建器词汇表 `query_fields`、
+  `sort_fields`、`sort_directions`。每个 `query_fields` 项还带有可选的 `values`
+  （封闭字段的取值：`protocol` 为 `chat`/`responses`/`anthropic`/`systemone`，
+  `tier` 为 `zen`/`go`，模态为 `text`/`image`/`audio`/`video`/`pdf`；页面据此
+  渲染下拉或复选）与 `hint`（输入提示）。
+- `PUT /api/rotation`：提交 `sota` / `sweet` 的 `alias`、完整 `order`，
+  `custom` 分组数组，以及 `first_output_seconds`；别名不得重复或与真实模型 ID
+  冲突，静态分组至少一个成员，查询分组至少一个条件且与 `order` 互斥。
+- `POST /api/rotation/preview`：`{"query":{...},"sort":{...},"pin":[...]}`；返回
+  按当前目录解析出的匹配模型与优先级，供页面实时预览，不修改轮转状态。
+- `POST /api/rotation/current`：`{"group":"sota","model":"glm-5.3"}`；立即
+  修改当前模型并解除该模型的临时暂停。
 
 界面支持简中、英语、越南语、意大利语，语言与主题保存在浏览器。旧 `#playground`、`#logs` 会进入诊断，`#availability` 进入模型与额度。
 

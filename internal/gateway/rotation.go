@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -21,17 +22,24 @@ import (
 	"opencode2api/internal/telemetry"
 )
 
-// syncRotation tells the rotation manager which catalog models the Go tier can
-// serve right now: every model with a Go route except System One models, and
-// none while no Go key is configured.
-func (g *Gateway) syncRotation() {
-	available := map[string]bool{}
+// availableRotationModels lists the models a rotation group may use. A group
+// draws from both authenticated tiers (Zen and Go) in prefer order, mirroring
+// normal inference; the anonymous lane is not part of a rotation.
+func (g *Gateway) availableRotationModels() []string {
+	models := make([]string, 0, len(g.catalog.List()))
 	for _, model := range g.catalog.List() {
-		if route, err := g.routeForModel(model, config.TierGo); err == nil && route.Protocol != wire.SystemOne {
-			available[model] = true
+		if route, err := g.routeForModel(model, ""); err == nil && !route.Anonymous && route.Protocol != wire.SystemOne {
+			models = append(models, model)
 		}
 	}
-	g.rotation.Sync(available)
+	sort.Strings(models)
+	return models
+}
+func (g *Gateway) syncRotation() {
+	g.rotation.Sync(g.rotationFacts())
+}
+func (g *Gateway) rotationFacts() []config.ModelFacts {
+	return g.catalog.Facts(len(g.cfg.ZenKeys) > 0, len(g.cfg.GoKeys) > 0, false)
 }
 
 // RotationSnapshot resyncs the rotation groups with the current catalog and
@@ -39,7 +47,85 @@ func (g *Gateway) syncRotation() {
 func (m *RuntimeController) RotationSnapshot() rotation.Snapshot {
 	r := m.current.Load()
 	r.gateway.syncRotation()
-	return m.rotation.Snapshot()
+	snapshot := m.rotation.Snapshot()
+	snapshot.AvailableModels = r.gateway.availableRotationModels()
+	snapshot.QueryFields = queryFields(r.gateway.rotationFacts())
+	snapshot.SortFields = config.SortFields()
+	snapshot.SortDirections = config.SortDirections()
+	return snapshot
+}
+
+// queryFields describes the queryable fields and, for the closed fields
+// (protocol, tier, modalities), appends any extra values observed in the live
+// catalog to the canonical list so the WebUI offers exactly what exists.
+func queryFields(facts []config.ModelFacts) []config.QueryField {
+	fields := config.QueryFields()
+	observed := map[string]map[string]bool{}
+	add := func(field, value string) {
+		if value == "" {
+			return
+		}
+		if observed[field] == nil {
+			observed[field] = map[string]bool{}
+		}
+		observed[field][value] = true
+	}
+	for _, fact := range facts {
+		add("protocol", fact.Protocol)
+		for _, tier := range fact.Tier {
+			add("tier", tier)
+		}
+		for _, modality := range fact.InputModalities {
+			add("input_modalities", modality)
+		}
+		for _, modality := range fact.OutputModalities {
+			add("output_modalities", modality)
+		}
+	}
+	for i := range fields {
+		extra := observed[fields[i].Name]
+		if len(extra) == 0 {
+			continue
+		}
+		seen := map[string]bool{}
+		merged := append([]string(nil), fields[i].Values...)
+		for _, value := range merged {
+			seen[value] = true
+		}
+		rest := make([]string, 0, len(extra))
+		for value := range extra {
+			if !seen[value] {
+				rest = append(rest, value)
+			}
+		}
+		sort.Strings(rest)
+		fields[i].Values = append(merged, rest...)
+	}
+	return fields
+}
+
+// PreviewRotation resolves a query, sort and pin list against the live catalog
+// without touching rotation state, so the WebUI can preview group membership.
+func (m *RuntimeController) PreviewRotation(query config.RotationQuery, groupSort *config.GroupSort, pin []string) []config.ModelFacts {
+	r := m.current.Load()
+	if r == nil {
+		return nil
+	}
+	facts := r.gateway.rotationFacts()
+	factMap := make(map[string]config.ModelFacts, len(facts))
+	matched := make([]string, 0, len(facts))
+	for _, fact := range facts {
+		factMap[fact.ID] = fact
+		if query.Evaluate(fact) {
+			matched = append(matched, fact.ID)
+		}
+	}
+	order := config.ResolveOrder(matched, factMap, groupSort, pin, nil)
+	ordered := make([]config.ModelFacts, 0, len(order))
+	for _, id := range order {
+		ordered = append(ordered, factMap[id])
+	}
+	return ordered
 }
 
 // SelectRotation manually switches rotation group id to model, clearing any
@@ -114,7 +200,7 @@ func (g *Gateway) handleRotation(w http.ResponseWriter, r *http.Request, externa
 			break
 		}
 		visited[token.Model] = true
-		route, err := g.routeForModel(token.Model, config.TierGo)
+		route, err := g.routeForModel(token.Model, "")
 		if err != nil {
 			var oauthError *oauth.OAuthError
 			if errors.As(err, &oauthError) {
@@ -123,12 +209,15 @@ func (g *Gateway) handleRotation(w http.ResponseWriter, r *http.Request, externa
 			}
 			continue
 		}
+		if route.Anonymous || route.Protocol == wire.SystemOne {
+			continue
+		}
 		counted := false
 		for n := 1; n <= 3 && ctx.Err() == nil; n++ {
 			total++
 			if meta != nil {
 				meta.Model = token.Model
-				meta.Tier = "go"
+				meta.Tier = string(route.Tier)
 				meta.Protocol = route.Protocol
 				meta.Attempts = total
 				meta.Usage = wire.Usage{}
@@ -235,35 +324,47 @@ func (g *Gateway) rotationAttempt(parent context.Context, w http.ResponseWriter,
 	var resp *http.Response
 	var toolRenames *wire.ToolRenames
 	shaped := false
-	if g.cfg.GoOAuth != nil {
-		resp, err = g.oauthAttempt(ctx, route, bodies[config.TierGo], ids, attempt, attempt-1, 0)
+	if g.tierOAuth(route.Tier) != nil {
+		resp, err = g.oauthAttempt(ctx, route, bodies[route.Tier], ids, attempt, attempt-1, 0)
 	} else {
 		var body []byte
-		body, toolRenames, shaped = g.shapeKeyBody(ctx, bodies[config.TierGo], route, config.TierGo)
+		body, toolRenames, shaped = g.shapeKeyBody(ctx, bodies[route.Tier], route, route.Tier)
 		setRequestShape(parent, shaped, toolRenames)
-		cursor := g.goNodes.CursorFor(ids.Session)
+		// A group rotates across the authenticated tiers the model advertises.
+		// route.Tier is the preferred tier, so a model present on both Zen and Go
+		// follows prefer; a model on only one tier uses that tier's key pool.
+		nodes := g.zenNodes
+		baseURL := g.cfg.Upstream.Zen
+		if route.Tier == config.TierGo {
+			nodes = g.goNodes
+			baseURL = g.cfg.Upstream.Go
+		}
+		cursor := nodes.CursorFor(ids.Session)
 		var node *upstreamNode
+		// Each group attempt is exactly one HTTP call. Key selection may change,
+		// but there is no nested retry, stale-reasoning replay, or model-wide key ban.
 		for selection := 0; selection < attempt; selection++ {
 			node = cursor.Next()
 		}
 		if node == nil {
-			result.err = errors.New("no Go key")
+			result.err = fmt.Errorf("no %s key", route.Tier)
 			return result
 		}
-		proxy := g.goNodes.Proxy(node)
+		proxy := nodes.Proxy(node)
 		if proxy == nil {
 			result.err = errors.New("no proxy")
 			return result
 		}
-		req, requestErr := upstreamRequest(ctx, g.cfg.Upstream.Go, route.Protocol, body, ids, node.key)
+		req, requestErr := upstreamRequest(ctx, baseURL, route.ProtocolFor(route.Tier), body, ids, node.key)
 		if requestErr != nil {
 			result.err = requestErr
 			return result
 		}
+		// A reused connection must not cause net/http to implicitly replay POSTs.
 		req.GetBody = nil
 		client := *proxy.client
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		setRequestCredential(parent, config.TierGo, config.KeyDisplayID(node.key), "key", false, proxy)
+		setRequestCredential(parent, route.Tier, config.KeyDisplayID(node.key), "key", false, proxy)
 		started := time.Now()
 		if proxy.pool {
 			req.Close = true
@@ -274,11 +375,8 @@ func (g *Gateway) rotationAttempt(parent context.Context, w http.ResponseWriter,
 		}
 		g.recordUpstreamAttempt(parent, route, ids, attempt, config.KeyDisplayID(node.key), "key", false, proxy, resp, err, time.Since(started))
 		if parent.Err() == nil {
-			g.observeKeyResult(parent, g.goNodes, node, proxy, resp, err)
+			g.observeKeyResult(parent, nodes, node, proxy, resp, err)
 		}
-	}
-	if err != nil && ctx.Err() != nil && parent.Err() == nil && !isProxyFailure(err) {
-		err = errFirstEventTimeout
 	}
 	if resp != nil {
 		defer resp.Body.Close()
@@ -293,10 +391,10 @@ func (g *Gateway) rotationAttempt(parent context.Context, w http.ResponseWriter,
 		}
 		return result
 	}
-	if g.cfg.GoOAuth != nil && resp.StatusCode == http.StatusUnauthorized {
+	if g.tierOAuth(route.Tier) != nil && resp.StatusCode == http.StatusUnauthorized {
 		w.Header().Set("x-request-id", ids.Request)
 		g.copyErrorResponse(w, external, resp, ids.Request)
-		result.err = errors.New("Go OAuth authorization was rejected")
+		result.err = errors.New("OAuth authorization was rejected")
 		result.reason = "oauth_auth_error"
 		result.committed = true
 		return result
