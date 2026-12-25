@@ -364,5 +364,20 @@ class TestV2Prompt(Base):
         self.assertNotIn("You are opencode, an interactive CLI tool", upstream)
 
 
+class TestChatN(Base):
+    """Chat n>1 is rejected locally instead of silently returning one choice."""
+
+    def test_n_greater_than_one_is_rejected(self):
+        m = self.mock()
+        g = self.gateway(m)
+        g.start()
+        before = len(m.posts())
+        r = g.chat(n=3)
+        self.assertEqual(r.status, 400, r.text)
+        self.assertEqual(len(m.posts()), before)
+        self.assertEqual(g.chat(n=1).status, 200)
+        self.assertEqual(g.chat(n=0).status, 400)
+
+
 if __name__ == "__main__":
     unittest.main()

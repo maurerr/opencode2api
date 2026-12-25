@@ -353,6 +353,16 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 			wire.WriteError(w, external, http.StatusBadRequest, "model is required", "invalid_request_error", "model")
 			return
 		}
+		if external == wire.Chat {
+			// The gateway serves a single completion; silently dropping n>1
+			// would return fewer choices than the client asked for.
+			if raw, present := payload["n"]; present {
+				if n, ok := raw.(float64); !ok || n != 1 {
+					wire.WriteError(w, external, http.StatusBadRequest, "n must be 1; multiple choices are not supported", "invalid_request_error", "n")
+					return
+				}
+			}
+		}
 		if id := g.rotation.GroupID(model); id != "" {
 			g.handleRotation(w, r, external, payload, id, model)
 			return
