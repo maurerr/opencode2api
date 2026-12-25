@@ -66,7 +66,7 @@ func TestRefreshTierUnionsModelListsAcrossKeys(t *testing.T) {
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	monitor := telemetry.Monitor()
-	gw, err := New(cfg, logger, monitor)
+	gw, err := New(cfg, logger, monitor, nil)
 	if err != nil {
 		t.Fatalf("gateway New: %v", err)
 	}
@@ -123,7 +123,7 @@ func TestRefreshTierAllKeysFailReturnsNil(t *testing.T) {
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	monitor := telemetry.Monitor()
-	gw, err := New(cfg, logger, monitor)
+	gw, err := New(cfg, logger, monitor, nil)
 	if err != nil {
 		t.Fatalf("gateway New: %v", err)
 	}
