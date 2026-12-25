@@ -149,7 +149,8 @@ func (g *Gateway) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	if len(issues) > 0 {
 		status = "degraded"
 	}
-	blocking := modelStatus == "pending" || modelStatus == "empty" || warpBlocking || proxyBlocking
+	blocking := modelStatus == "pending" || modelStatus == "empty" || warpBlocking || proxyBlocking ||
+		(zenKeys+goKeys == 0 && !g.cfg.Anonymous)
 	httpStatus := http.StatusOK
 	ready := !blocking
 	if blocking {
