@@ -431,6 +431,9 @@ class TestPool(Base):
         m = self.mock(script)
         g = self.gateway(m, zen_keys=["zk-bad", "zk-good"], config={"performance": {"failure_cooldown_seconds": 60}})
         g.start()
+        # Wait for the catalog so a mid-test runtime swap cannot reset the
+        # key cooldown this test measures.
+        self.assertTrue(g.wait_exposed())
         for _ in range(6):
             self.assertEqual(g.chat().status, 200)
         bad_hits = [r for r in m.posts() if r["key"] == "zk-bad"]

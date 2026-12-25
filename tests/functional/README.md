@@ -10,11 +10,9 @@ mock upstreams. Python standard library only (Python 3; Node for the i18n check)
 
 Pass a test id to run a subset, e.g. `tests/functional/run.sh test_functional.TestPool`.
 
-`test_pr_features.py` holds black-box tests for behaviours proposed by open
-upstream PRs. It is not part of the default run, because most of it describes
-features that are not on main yet (expected to fail there, pass on the PR).
-Run it explicitly against a PR checkout: `tests/functional/run.sh
-test_pr_features`. When a PR merges, move its class into `test_functional.py`.
+`test_pr_features.py` holds black-box tests for the behaviours added by the
+merged upstream PRs, each class tagged with its PR. It runs as part of the
+default Tier 1 suite on this branch.
 
 Test ids follow the functional test plan: `CFG-*` configuration, `PRO-*` protocol
 bridging, `POL-*` key pool, `ADM-*` admin API and WebUI, `TEL-*` telemetry.

@@ -363,7 +363,6 @@ func renameAndCompleteTools(payload map[string]any, protocol wire.Protocol, v1 b
 		}
 	}
 	shaped := make([]any, 0, len(items)+len(officialToolNames(v1)))
-	renamedClientNames := make([]string, 0, len(items))
 	for _, item := range items {
 		entry, ok := item.(map[string]any)
 		if !ok {
@@ -391,7 +390,6 @@ func renameAndCompleteTools(payload map[string]any, protocol wire.Protocol, v1 b
 			if wireName != name {
 				setToolName(protocol, entry, wireName)
 			}
-			renamedClientNames = append(renamedClientNames, name)
 		}
 		if custom {
 			renames.MarkCustom(name)

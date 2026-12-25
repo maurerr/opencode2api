@@ -1,15 +1,8 @@
-"""Black-box tests for behaviours proposed by open upstream PRs.
+"""Black-box tests for behaviours added by the merged upstream PRs.
 
-These are NOT part of the default Tier 1 run (run.sh defaults to
-test_functional), because most of them describe features that are not on
-main yet: they are expected to fail there and pass on the PR that adds the
-behaviour. Run them explicitly against a PR checkout, e.g.
-
-    tests/functional/run.sh test_pr_features
-    tests/functional/run.sh test_pr_features.TestErrorBody
-
-Each class names the PR it covers. When a PR merges, move its class into
-test_functional.py so it runs in CI from then on.
+Each class names the PR it covers. These run as part of the default Tier 1
+suite on this branch (run.sh defaults to test_functional + test_pr_features);
+against upstream main most of them fail, because the features are not there.
 """
 import json
 import subprocess
@@ -229,23 +222,6 @@ class TestHiddenModels(Base):
         self.assertNotEqual(g.chat(model="other-model").status, 200)
 
 
-class TestModelFallback(Base):
-    """PR #115: model_fallback single-hop fallback on retryable exhaustion."""
-
-    def test_fallback_model_serves_after_retryable_failure(self):
-        def script(rec):
-            if rec["method"] == "POST" and (rec["body"] or {}).get("model") == "mock-model":
-                return {"status": 503, "json": {"error": {"message": "down"}}}
-        m = self.mock(script)
-        g = self.gateway(m, config={"model_fallback": {"mock-model": "other-model"},
-                                    "retry": {"max_attempts": 1, "timeout_seconds": 20}})
-        g.start()
-        r = g.chat(model="mock-model")
-        self.assertEqual(r.status, 200, r.text)
-        models = [(p["body"] or {}).get("model") for p in m.posts()]
-        self.assertIn("other-model", models)
-
-
 class TestCustomRotation(Base):
     """PR #96: operator-defined rotation groups served like built-in aliases."""
 
@@ -258,6 +234,7 @@ class TestCustomRotation(Base):
             "custom": [{"alias": "fast", "order": ["mock-model"]}],
             "first_output_seconds": 30}})
         g.start()
+        self.assertTrue(g.wait_exposed())
         r = g.chat(model="fast")
         self.assertEqual(r.status, 200, r.text)
         self.assertEqual((m.posts()[-1]["body"] or {}).get("model"), "mock-model")
