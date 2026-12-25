@@ -99,7 +99,11 @@ class TestConfig(Base):
         self.assertEqual(g.call("GET", "/v1/models", key=new_key).status, 200)
         with open(g.config_path) as f:
             json.load(f)  # never truncated
-        self.assertNotIn(".tmp", " ".join(os.listdir(g.dir)))
+        # No config-write temp files may be left behind. Other writers in the
+        # same directory (model catalog cache) use their own .tmp names and
+        # may legitimately be mid-refresh, so they are not asserted here.
+        leftovers = [n for n in os.listdir(g.dir) if n.startswith(".config") and n.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
 
     def test_cfg03_concurrent_writes_leave_valid_json(self):
         import threading

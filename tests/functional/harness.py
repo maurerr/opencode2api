@@ -109,6 +109,22 @@ class Mock:
                             time.sleep(spec["frame_delay"])
                     self.wfile.write(b"0\r\n\r\n")
                     return
+                if "raw" in spec:
+                    data = spec["raw"]
+                    self.send_response(status)
+                    self.send_header("Content-Type", spec.get("content_type", "application/json"))
+                    # A stalled body declares more bytes than it ever sends.
+                    self.send_header("Content-Length", str(len(data) + (1000 if spec.get("stall") else 0)))
+                    for k, v in extra.items():
+                        self.send_header(k, v)
+                    self.end_headers()
+                    self.wfile.write(data)
+                    self.wfile.flush()
+                    if spec.get("stall"):
+                        time.sleep(spec["stall"])
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                        self.close_connection = True
+                    return
                 data = json.dumps(spec.get("json", {})).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -172,7 +188,8 @@ def http_request(addr, method, path, headers=None, body=None, timeout=15):
 
 
 class Gateway:
-    def __init__(self, mock=None, config=None, zen_keys=("zk-primary",), server_keys=("sk-test",), raw_config=None, workdir=None):
+    def __init__(self, mock=None, config=None, zen_keys=("zk-primary",), server_keys=("sk-test",), raw_config=None, workdir=None, extra_args=(), env=None):
+        self.extra_args, self.env = list(extra_args), env
         self.mock = mock
         self.dir = workdir or tempfile.mkdtemp(prefix="o2a-")
         self.owns_dir = workdir is None
@@ -213,7 +230,7 @@ class Gateway:
         if not os.path.exists(self.config_path):
             self.write_config()
         self.log = open(self.log_path, "ab")
-        self.proc = subprocess.Popen([BIN, "-config", self.config_path], stdout=self.log, stderr=subprocess.STDOUT, cwd=self.dir)
+        self.proc = subprocess.Popen([BIN, "-config", self.config_path, *self.extra_args], stdout=self.log, stderr=subprocess.STDOUT, cwd=self.dir, env={**os.environ, **self.env} if self.env else None)
         if wait:
             self.wait_ready()
         return self
@@ -282,8 +299,8 @@ class Gateway:
         body.update(extra)
         return self.call("POST", "/v1/chat/completions", body, key=key)
 
-    def login(self, password=None):
-        r = http_request(self.web, "POST", "/api/auth/login", {}, {"username": self.admin_user, "password": password or self.admin_pass})
+    def login(self, password=None, headers=None):
+        r = http_request(self.web, "POST", "/api/auth/login", headers or {}, {"username": self.admin_user, "password": password or self.admin_pass})
         if r.status == 200:
             self.csrf = r.json()["csrf_token"]
             self.cookie = r.headers["set-cookie"].split(";")[0]
