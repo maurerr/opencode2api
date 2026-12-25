@@ -644,13 +644,21 @@ func (m *RuntimeController) DebugModels() ([]modelcatalog.RouteDiagnostic, model
 		return nil, modelcatalog.MetadataSnapshot{}
 	}
 	gateway := runtime.gateway
-	models := gateway.catalog.List()
-	result := make([]modelcatalog.RouteDiagnostic, 0, len(models))
-	for _, model := range models {
-		result = append(result, gateway.routeDiagnostic(model, ""))
+	// ListAll keeps hidden models in the routing table (tail, collapsed) so the
+	// operator can unhide them in place; everything that routes or advertises
+	// models stays on List.
+	all := gateway.catalog.ListAll()
+	visible := make([]modelcatalog.RouteDiagnostic, 0, len(all))
+	hidden := make([]modelcatalog.RouteDiagnostic, 0)
+	for _, model := range all {
+		diagnostic := gateway.routeDiagnostic(model, "")
+		if diagnostic.Hidden {
+			hidden = append(hidden, diagnostic)
+			continue
+		}
+		visible = append(visible, diagnostic)
 	}
-	metadata := gateway.catalog.MetadataSnapshot()
-	return result, metadata
+	return append(visible, hidden...), gateway.catalog.MetadataSnapshot()
 }
 
 // DebugRoute reports how the current runtime would route a request for model

@@ -184,6 +184,7 @@ func New(cfg config.Config, logger *slog.Logger, monitor *telemetry.Metrics, war
 	catalog := models.Catalog(cfg.Prefer, cfg.Models.Protocols)
 	catalog.SetRefreshInterval(time.Duration(cfg.Models.RefreshSeconds) * time.Second)
 	catalog.SetFreeOnly(cfg.Models.FreeOnly)
+	catalog.SetHidden(cfg.Models.Hidden)
 	redactor := config.SecretRedactor()
 	redactor.Replace(cfg)
 	gateway := &Gateway{
@@ -313,6 +314,17 @@ func requestShapeFrom(ctx context.Context) requestShape {
 	return requestShape{}
 }
 
+// rejectHiddenModel answers a model blocked by models.hidden with a message
+// that names the real cause; the generic "unsupported protocol" error would be
+// misleading, because a hidden model can still be perfectly routable.
+func (g *Gateway) rejectHiddenModel(w http.ResponseWriter, p wire.Protocol, model string) bool {
+	if !g.catalog.IsHidden(model) {
+		return false
+	}
+	wire.WriteError(w, p, http.StatusNotFound, fmt.Sprintf("model %q is hidden by the operator and is not exposed to clients", model), "invalid_request_error", "model")
+	return true
+}
+
 func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(context.WithValue(r.Context(), requestShapeContextKey{}, &requestShape{}))
@@ -358,6 +370,9 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 				_, included := connection.Routes[model]
 				oauthModel = oauthModel || included
 			}
+		}
+		if g.rejectHiddenModel(w, external, model) {
+			return
 		}
 		if !oauthModel && !g.catalog.Supported(model) {
 			if g.catalog.HasUnsupportedProtocol(model) {
@@ -697,6 +712,9 @@ func (g *Gateway) handleSystemOne(w http.ResponseWriter, r *http.Request) {
 	model, publicModel := g.resolveModel(model)
 	if model != publicModel {
 		payload["model"] = model
+	}
+	if g.rejectHiddenModel(w, wire.SystemOne, model) {
+		return
 	}
 	if strippedEnvironment || model != publicModel {
 		body, err = rewriteModelBody(body, model, strippedEnvironment)

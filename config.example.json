@@ -35,7 +35,8 @@
     "aliases": {},
     "strip_free_suffix": false,
     "free_only": false,
-    "active_probes": false
+    "active_probes": false,
+    "hidden": []
   },
   "performance": {
     "max_idle_conns": 2048,

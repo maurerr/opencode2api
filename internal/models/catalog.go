@@ -55,6 +55,10 @@ type RouteDiagnostic struct {
 	KeyTiers             []config.Tier                 `json:"key_tiers,omitempty"`
 	AnonymousEligibility AnonymousDecision             `json:"anonymous_eligibility"`
 	RouteError           string                        `json:"route_error,omitempty"`
+	// Hidden mirrors models.hidden for the routing table. It is display state
+	// only: hidden models keep their diagnostic row so the operator can unhide
+	// them in place, sorted to the tail of the table.
+	Hidden bool `json:"hidden,omitempty"`
 }
 
 // ModelCatalog knows which models the Zen and Go tiers advertise, their native
@@ -82,6 +86,7 @@ type ModelCatalog struct {
 	freeOnly        bool
 	oauthTiers      map[config.Tier]bool
 	pendingTiers    map[config.Tier]bool
+	hidden          map[string]bool
 }
 
 // CatalogSnapshot summarizes the catalog for health reporting. Exposed counts
@@ -111,6 +116,7 @@ func Catalog(prefer config.Tier, overrides map[string]string) *ModelCatalog {
 		zen: map[string]bool{}, goModels: map[string]bool{}, protocols: protocols,
 		nativeProtocols: map[config.Tier]map[string]wire.Protocol{config.TierZen: {}, config.TierGo: {}},
 		unsupported:     map[config.Tier]map[string]bool{config.TierZen: {}, config.TierGo: {}}, prefer: prefer,
+		hidden:      map[string]bool{},
 		cacheSource: "none",
 	}
 }
@@ -174,6 +180,36 @@ func (c *ModelCatalog) SetFreeOnly(enabled bool) {
 func (c *ModelCatalog) freeOnlyErrorLocked(model string) error {
 	if c.freeOnly && !c.anonymousDecision(model).Allowed {
 		return fmt.Errorf("model %q is not free and models.free_only is enabled", model)
+	}
+	return nil
+}
+
+// SetHidden replaces the operator's blocklist. Hidden models disappear from
+// discovery, routing, rotation and diagnostics, but stay in the catalog so the
+// availability page can still list them and unhide them later.
+func (c *ModelCatalog) SetHidden(models []string) {
+	set := make(map[string]bool, len(models))
+	for _, model := range models {
+		if model = strings.TrimSpace(model); model != "" {
+			set[model] = true
+		}
+	}
+	c.mu.Lock()
+	c.hidden = set
+	c.mu.Unlock()
+}
+
+// IsHidden reports whether the operator blocked a model.
+func (c *ModelCatalog) IsHidden(model string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.hidden[model]
+}
+
+// hiddenErrorLocked rejects blocked models on both routing entry points.
+func (c *ModelCatalog) hiddenErrorLocked(model string) error {
+	if c.hidden[model] {
+		return fmt.Errorf("model %q is hidden by models.hidden", model)
 	}
 	return nil
 }
@@ -335,6 +371,9 @@ func (c *ModelCatalog) routeLocked(model string, hasZenKeys, hasGoKeys, hasAnony
 	if err := c.freeOnlyErrorLocked(model); err != nil {
 		return Route{}, err
 	}
+	if err := c.hiddenErrorLocked(model); err != nil {
+		return Route{}, err
+	}
 	keyTiers := c.keyTierOrderLocked(model, hasZenKeys, hasGoKeys)
 	// OpenCode's public credential belongs to the Zen tier. Every free model
 	// starts there unless the Zen capability data marks it unsupported, even if
@@ -443,6 +482,9 @@ func (c *ModelCatalog) RouteForTier(model string, tier config.Tier, hasZenKeys, 
 	if err := c.freeOnlyErrorLocked(model); err != nil {
 		return Route{}, err
 	}
+	if err := c.hiddenErrorLocked(model); err != nil {
+		return Route{}, err
+	}
 	catalogPending := len(c.zen) == 0 && len(c.goModels) == 0
 	advertised := c.zen[model]
 	if tier == config.TierGo {
@@ -520,7 +562,7 @@ func (c *ModelCatalog) Diagnostic(model string, requested wire.Protocol, hasZenK
 	}
 	diagnostic := RouteDiagnostic{
 		Model: model, RequestedProtocol: requested, NativeProtocol: protocol, NativeProtocols: nativeProtocols, ProtocolSource: source,
-		AvailableZen: zen, AvailableGo: goModel, AnonymousEligibility: anonymousDecisionWithPricing(model, pricing),
+		AvailableZen: zen, AvailableGo: goModel, AnonymousEligibility: anonymousDecisionWithPricing(model, pricing), Hidden: c.hidden[model],
 	}
 	route, err := c.Route(model, hasZenKeys, hasGoKeys, hasAnonymous)
 	if err != nil {
@@ -549,6 +591,22 @@ func (c *ModelCatalog) List() []string {
 	models := ids[:0]
 	for _, model := range ids {
 		if c.supportedLocked(model) {
+			models = append(models, model)
+		}
+	}
+	return models
+}
+
+// ListAll returns every protocol-supported model, hidden ones included. Only
+// the availability page and its admin API consult it: everything that routes or
+// advertises models stays on List.
+func (c *ModelCatalog) ListAll() []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	ids := c.modelIDsLocked()
+	models := ids[:0]
+	for _, model := range ids {
+		if c.supportedAnyLocked(model) {
 			models = append(models, model)
 		}
 	}
@@ -774,6 +832,15 @@ func (c *ModelCatalog) priceDeprecatedLocked(model string) bool {
 }
 
 func (c *ModelCatalog) supportedLocked(model string) bool {
+	if c.hidden[model] {
+		return false
+	}
+	return c.supportedAnyLocked(model)
+}
+
+// supportedAnyLocked answers the protocol question without consulting the
+// blocklist, so the availability page can list hidden models.
+func (c *ModelCatalog) supportedAnyLocked(model string) bool {
 	if len(c.zen) == 0 && len(c.goModels) == 0 {
 		return true
 	}

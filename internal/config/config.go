@@ -263,6 +263,9 @@ type ModelsConfig struct {
 	// every further trip up to MaxHours. An absent block leaves the lane
 	// unpaused, which is the previous behavior.
 	AnonymousBackoff *AnonymousBackoffConfig `json:"anonymous_backoff,omitempty"`
+	// Hidden blocks models from discovery and routing without removing them
+	// from the catalog, so the operator can unhide them later.
+	Hidden []string `json:"hidden,omitempty"`
 }
 
 // AnonymousBackoffConfig tunes the keyless lane's circuit breaker. Zero fields
@@ -473,6 +476,7 @@ func Normalize(path string, cfg Config) (Config, error) {
 		}
 		*account.connection = connection
 	}
+	normalizeHidden(&cfg)
 	if cfg.Prefer != TierZen && cfg.Prefer != TierGo {
 		return Config{}, errors.New("prefer must be \"zen\" or \"go\"")
 	}
@@ -776,6 +780,9 @@ func Clone(cfg Config) Config {
 			aliases[public] = model
 		}
 		cfg.Models.Aliases = aliases
+	}
+	if cfg.Models.Hidden != nil {
+		cfg.Models.Hidden = append([]string(nil), cfg.Models.Hidden...)
 	}
 	if cfg.Reasoning.EffortByModel != nil {
 		efforts := make(map[string]string, len(cfg.Reasoning.EffortByModel))
