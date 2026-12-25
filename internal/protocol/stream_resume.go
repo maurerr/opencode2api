@@ -143,7 +143,7 @@ func ForwardStreamResumable(ctx context.Context, writer http.ResponseWriter, rea
 			WriteError(writer, Chat, http.StatusBadGateway, "upstream SSE stream failed", "upstream_error", "")
 			return total, reported, cause
 		}
-		emitter := bridgeStreamEmitter(writer, flusher, Chat, state.model)
+		emitter := bridgeStreamEmitter(writer, flusher, Chat, state.model, nil)
 		if emitErr := emitUnexpectedStreamError(emitter, cause); emitErr != nil {
 			return total, reported, emitErr
 		}
