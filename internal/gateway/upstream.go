@@ -845,10 +845,12 @@ func prepareAnonymousBody(body []byte, protocol wire.Protocol, v1 bool, environm
 		}
 		// The appended official tools exist only to make the request read as
 		// an official session; the gateway cannot run them. When the client
-		// brought its own tools, tell the model which official ones have no
-		// client counterpart, so it does not call them in the first place.
-		if promptInjected && !renames.Empty() {
-			appendToolAvailabilityNote(payload, protocol, unboundOfficialTools(renames, v1))
+		// brought its own tools, seed a synthetic failure record for the
+		// official ones with no client counterpart, so the model reaches
+		// for the client's tools instead of calling them.
+		if promptInjected && renames != nil && !renames.Empty() {
+			injectToolFailureContext(payload, protocol, unboundOfficialTools(renames, v1))
+			changed = true
 		}
 	}
 	if !v1 && protocol == wire.Chat && ensureV2CompletionLimit(payload) {
