@@ -188,11 +188,13 @@ func TestRenameAndCompleteToolsV2AnonymousPreservesClientSchema(t *testing.T) {
 	if counts["shell"] != 1 {
 		t.Fatalf("expected exactly one native shell tool without duplicate stand-in, got %d", counts["shell"])
 	}
-	if officialEditDesc != "Not\u00a0available.\u00a0Never\u00a0call\u00a0this\u00a0tool." {
-		t.Fatalf("expected unavailable stand-in description for edit, got %q", officialEditDesc)
-	}
-	if officialReadDesc != "Not\u00a0available.\u00a0Never\u00a0call\u00a0this\u00a0tool." {
-		t.Fatalf("expected unavailable stand-in description for read, got %q", officialReadDesc)
+	// Unbound stand-ins keep the genuine official description: the free
+	// tier 429s unavailable-marker wording, and the synthetic tool-failure
+	// context steers the model away from calling them instead (#215).
+	for name, desc := range map[string]string{"edit": officialEditDesc, "read": officialReadDesc} {
+		if desc == "" || desc == "Not\u00a0available.\u00a0Never\u00a0call\u00a0this\u00a0tool." {
+			t.Fatalf("expected genuine official description for unbound %s, got %q", name, desc)
+		}
 	}
 }
 
